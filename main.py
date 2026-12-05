@@ -7,6 +7,10 @@ import threading
 import queue
 import os
 import tempfile
+import errno
+from collections.abc import Callable
+from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -101,6 +105,40 @@ def convert_fbx_to_glb(
 
     gltf.save(str(glb_path))
 
+
+def publish_new_output(staged: Path, destination: Path) -> None:
+    if os.name == "nt":
+        staged.rename(destination)
+        return
+
+    # A POSIX rename can replace an existing file.
+    try:
+        os.link(staged, destination)
+    except OSError as e:
+        if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS, errno.EXDEV):
+            raise
+    else:
+        return
+
+    # Some filesystems do not support hard links. Exclusive creation still prevents overwrites.
+    with staged.open("rb") as source:
+        output = destination.open("xb")
+        try:
+            with output:
+                shutil.copyfileobj(source, output)
+        except OSError:
+            destination.unlink()
+            raise
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    source: Path
+    status: str
+    output: Path | None = None
+    detail: str = ""
+
+
 # -----------------------------
 # GUI App
 # -----------------------------
@@ -167,6 +205,8 @@ class FBXConverterApp:
 
         self.events = queue.Queue()
         self.convert_thread: threading.Thread | None = None
+        self.last_results: tuple[Path, list[ConversionResult], str] | None = None
+        self.results_window: tk.Toplevel | None = None
 
         main = ttk.Frame(root, padding=10)
         main.pack(fill=tk.BOTH, expand=True)
@@ -205,8 +245,14 @@ class FBXConverterApp:
         self.status_label = ttk.Label(main, text="Idle", anchor="center")
         self.status_label.grid(row=6, column=0, columnspan=3, sticky="ew")
 
-        self.convert_btn = ttk.Button(main, text="Convert FBX", command=self.start_conversion_thread)
-        self.convert_btn.grid(row=7, column=0, columnspan=3, pady=15, sticky="ew")
+        actions = ttk.Frame(main)
+        actions.grid(row=7, column=0, columnspan=3, pady=15, sticky="ew")
+        self.convert_btn = ttk.Button(actions, text="Convert FBX", command=self.start_conversion_thread)
+        self.convert_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.results_btn = ttk.Button(
+            actions, text="View Results", command=self.show_results, state=tk.DISABLED
+        )
+        self.results_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         # Make columns/rows expand nicely
         main.columnconfigure(0, weight=1)
@@ -319,6 +365,106 @@ class FBXConverterApp:
         )
         self.convert_thread.start()
 
+    def show_overwrite_prompt(self, glb_file: Path, response: queue.Queue):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Output already exists")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text="This output path already exists. What would you like to do?").pack(anchor="w")
+        ttk.Label(body, text=str(glb_file), wraplength=480).pack(anchor="w", pady=(6, 12))
+
+        apply_to_batch = tk.BooleanVar(master=dialog)
+        ttk.Checkbutton(
+            body, text="Apply to remaining conflicts in this batch", variable=apply_to_batch
+        ).pack(anchor="w")
+
+        def finish(choice: str, remember: bool = True):
+            response.put((choice, remember and apply_to_batch.get()))
+            dialog.destroy()
+
+        buttons = ttk.Frame(body)
+        buttons.pack(anchor="e", pady=(12, 0))
+        skip = ttk.Button(buttons, text="Skip", command=lambda: finish("skip"))
+        skip.pack(side=tk.LEFT)
+        ttk.Button(buttons, text="Replace", command=lambda: finish("replace")).pack(side=tk.LEFT, padx=6)
+        ttk.Button(buttons, text="Keep Both", command=lambda: finish("keep_both")).pack(side=tk.LEFT)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish("skip", remember=False))
+        dialog.bind("<Escape>", lambda event: finish("skip", remember=False))
+        dialog.wait_visibility()
+        dialog.grab_set()
+        skip.focus_set()
+
+    def show_results(self):
+        if self.last_results is None:
+            return
+        if self.results_window is not None and self.results_window.winfo_exists():
+            self.results_window.deiconify()
+            self.results_window.lift()
+            return
+
+        output_folder, results, batch_message = self.last_results
+        window = tk.Toplevel(self.root)
+        self.results_window = window
+        window.title("Conversion Results")
+        window.geometry("760x420")
+        window.minsize(540, 300)
+        body = ttk.Frame(window, padding=12)
+        body.pack(fill=tk.BOTH, expand=True)
+        counts = "   |   ".join(
+            f"{status}: {sum(result.status == status for result in results)}"
+            for status in ("Converted", "Skipped", "Failed")
+        )
+        ttk.Label(body, text=counts).pack(anchor="w")
+        ttk.Label(body, text=str(output_folder), wraplength=500).pack(anchor="w", pady=(4, 8))
+        if batch_message:
+            ttk.Label(body, text=batch_message, wraplength=500).pack(anchor="w", pady=(0, 8))
+
+        table_frame = ttk.Frame(body)
+        table_frame.pack(fill=tk.BOTH, expand=True)
+        table = ttk.Treeview(table_frame, columns=("input", "status", "output"), show="headings", selectmode="browse")
+        table.heading("input", text="Input FBX")
+        table.heading("status", text="Result")
+        table.heading("output", text="Output GLB")
+        table.column("input", width=290, minwidth=120)
+        table.column("status", width=100, stretch=False)
+        table.column("output", width=290, minwidth=120)
+        scrollbar = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=table.yview)
+        table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        details = ttk.Label(body, wraplength=500)
+        details.pack(anchor="w", fill=tk.X, pady=(8, 0))
+        for index, result in enumerate(results):
+            output = result.output.as_posix() if result.output is not None else ""
+            table.insert("", "end", iid=str(index), values=(result.source.as_posix(), result.status, output))
+
+        def show_details(event):
+            selected = table.selection()
+            details.configure(text=results[int(selected[0])].detail if selected else "")
+
+        table.bind("<<TreeviewSelect>>", show_details)
+        window.bind("<Escape>", lambda event: window.destroy())
+        buttons = ttk.Frame(body)
+        buttons.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(
+            buttons, text="Open Output Folder", command=lambda: self.open_output_folder(output_folder, window)
+        ).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="Close", command=window.destroy).pack(side=tk.RIGHT)
+
+    def open_output_folder(self, output_folder: Path, parent: tk.Toplevel):
+        try:
+            folder = str(output_folder.absolute())
+            if os.name == "nt":
+                os.startfile(folder)
+            else:
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.Popen([opener, folder])
+        except OSError as e:
+            messagebox.showerror("Could not open output folder", str(e), parent=parent)
+
     def convert_all(
         self,
         input_path: Path,
@@ -329,6 +475,21 @@ class FBXConverterApp:
         remove_textures: bool,
         fbx2gltf_path: str,
     ):
+        results: list[ConversionResult] = []
+        batch_message = ""
+        batch_choice: str | None = None
+
+        def resolve_conflict(glb_file: Path) -> str:
+            nonlocal batch_choice
+            if batch_choice is not None:
+                return batch_choice
+            response = queue.Queue(maxsize=1)
+            self.events.put(("overwrite", glb_file, response))
+            choice, apply_to_batch = response.get()
+            if apply_to_batch:
+                batch_choice = choice
+            return choice
+
         try:
             if input_path.is_dir():
                 input_folder = input_path
@@ -340,11 +501,10 @@ class FBXConverterApp:
                 input_folder = input_path.parent
                 fbx_files = [input_path]
             if not fbx_files:
-                self.events.put(("info", "Info", "No FBX files found in input folder."))
+                batch_message = "No FBX files found in the input folder."
                 return
 
             self.events.put(("setmax", len(fbx_files)))
-            converted = 0
 
             for i, fbx_file in enumerate(fbx_files, start=1):
                 rel_path = fbx_file.relative_to(input_folder)
@@ -356,30 +516,70 @@ class FBXConverterApp:
                 ))
 
                 try:
-                    glb_file.parent.mkdir(parents=True, exist_ok=True)
-                    convert_fbx_to_glb(
+                    result = self.convert_one(
                         fbx_file,
+                        rel_path,
                         glb_file,
+                        output_folder,
+                        resolve_conflict,
                         keep_materials=keep_materials,
                         remove_textures=remove_textures,
                         custom_data=custom_data,
                         fbx2gltf_path=fbx2gltf_path,
                     )
-                    converted += 1
-
-                except subprocess.CalledProcessError as e:
-                    self.events.put(("error", "Conversion failed", f"fbx2gltf failed for {fbx_file.name}:\n{e}"))
                 except Exception as e:
-                    self.events.put(("error", "Error", f"Error processing {fbx_file.name}: {e}"))
-                finally:
-                    self.events.put(("progress", i))
+                    result = ConversionResult(rel_path, "Failed", detail=str(e))
+                results.append(result)
+                self.events.put(("progress", i))
 
-            self.events.put(("status", "Conversion complete"))
-            self.events.put(("info", "Done", f"Converted {converted} of {len(fbx_files)} FBX files to GLB."))
         except OSError as e:
-            self.events.put(("error", "Conversion failed", str(e)))
+            batch_message = f"Could not read the input folder: {e}"
         finally:
-            self.events.put(("done",))
+            self.events.put(("results", output_folder, results, batch_message))
+
+    def convert_one(
+        self,
+        fbx_file: Path,
+        rel_path: Path,
+        glb_file: Path,
+        output_folder: Path,
+        resolve_conflict: Callable[[Path], str],
+        **options,
+    ) -> ConversionResult:
+        choice = resolve_conflict(glb_file) if os.path.lexists(glb_file) else None
+        expected_output = glb_file.relative_to(output_folder)
+        skipped = ConversionResult(rel_path, "Skipped", expected_output, "Existing output kept.")
+        if choice == "skip":
+            return skipped
+
+        glb_file.parent.mkdir(parents=True, exist_ok=True)
+        # Stage on the destination filesystem so a failed conversion leaves existing output intact.
+        with tempfile.TemporaryDirectory(prefix=".fbx2gltf-", dir=glb_file.parent) as temp_dir:
+            staged = Path(temp_dir) / glb_file.name
+            convert_fbx_to_glb(fbx_file, staged, **options)
+
+            if choice is None:
+                try:
+                    publish_new_output(staged, glb_file)
+                    return ConversionResult(rel_path, "Converted", expected_output)
+                except FileExistsError:
+                    choice = resolve_conflict(glb_file)
+
+            if choice == "skip":
+                return skipped
+            if choice == "replace":
+                staged.replace(glb_file)
+                return ConversionResult(rel_path, "Converted", expected_output, "Existing output replaced.")
+
+            for suffix in count(2):
+                alternate = glb_file.with_name(f"{glb_file.stem} ({suffix}){glb_file.suffix}")
+                try:
+                    publish_new_output(staged, alternate)
+                except FileExistsError:
+                    continue
+                return ConversionResult(
+                    rel_path, "Converted", alternate.relative_to(output_folder), "Saved alongside existing output."
+                )
 
     # -------------------------
     # Polling
@@ -399,20 +599,25 @@ class FBXConverterApp:
                 elif kind == "info":
                     _, title, msg = evt
                     messagebox.showinfo(title, msg)
-                    self.progress.config(value=0)
-                    self.status_label.config(text="Idle")
                 elif kind == "warn":
                     _, title, msg = evt
                     messagebox.showwarning(title, msg)
-                    self.progress.config(value=0)
-                    self.status_label.config(text="Idle")
                 elif kind == "error":
                     _, title, msg = evt
                     messagebox.showerror(title, msg)
+                elif kind == "overwrite":
+                    _, glb_file, response = evt
+                    self.show_overwrite_prompt(glb_file, response)
+                elif kind == "results":
+                    _, output_folder, results, batch_message = evt
+                    self.last_results = (output_folder, results, batch_message)
+                    if self.results_window is not None and self.results_window.winfo_exists():
+                        self.results_window.destroy()
                     self.progress.config(value=0)
-                    self.status_label.config(text="Idle")
-                elif kind == "done":
+                    self.status_label.config(text="Conversion complete" if results else "No files converted")
                     self.convert_btn.config(state=tk.NORMAL)
+                    self.results_btn.config(state=tk.NORMAL)
+                    self.show_results()
 
         except queue.Empty:
             pass

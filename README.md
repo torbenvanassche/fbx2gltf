@@ -60,7 +60,8 @@ python .\main.py
    * Keep Materials / Remove Textures
    * Add custom metadata in JSON (default includes `"origin": "origin_of_files"`).
 4. Click **Convert FBX**.
-5. Progress bar and status messages will indicate conversion progress.
+5. If an output file already exists, choose **Skip**, **Replace**, or **Keep Both**. **Keep Both** saves the new file with a numbered suffix. You can apply your choice to the remaining conflicts in the batch.
+6. **Conversion Results** lists the converted, skipped, and failed files. Use **Open Output Folder** to see the files or **View Results** to reopen the latest report.
 
 ---
 
