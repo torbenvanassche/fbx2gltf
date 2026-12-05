@@ -6,6 +6,7 @@ import json
 import threading
 import queue
 import os
+import tempfile
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -92,11 +93,65 @@ def convert_fbx_to_glb(
 # -----------------------------
 # GUI App
 # -----------------------------
+DEFAULT_SETTINGS = {
+    "input_folder": "",
+    "output_folder": "",
+    "keep_materials": True,
+    "remove_textures": True,
+    "custom_data": json.dumps({"origin": "origin_pack_name"}, indent=4),
+}
+
+
+def settings_path() -> Path:
+    if sys.platform == "win32":
+        config_home = os.environ.get("APPDATA")
+        base = Path(config_home) if config_home else Path.home() / "AppData" / "Roaming"
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        config_home = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(config_home) if config_home else Path.home() / ".config"
+    return base / "fbx2gltf" / "settings.json"
+
+
+def load_settings(path: Path) -> dict:
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_SETTINGS.copy()
+
+    if not isinstance(saved, dict):
+        return DEFAULT_SETTINGS.copy()
+
+    settings = DEFAULT_SETTINGS.copy()
+    for key, default in DEFAULT_SETTINGS.items():
+        value = saved.get(key)
+        if type(value) is type(default):
+            settings[key] = value
+    return settings
+
+
+def save_settings(path: Path, settings: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    )
+    temp_path = Path(file.name)
+    try:
+        with file:
+            json.dump(settings, file, ensure_ascii=False, indent=4)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 class FBXConverterApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("FBX → GLB Converter")
         self.root.geometry("720x550")
+        self.settings_file = settings_path()
+        settings = load_settings(self.settings_file)
 
         self.events = queue.Queue()
         self.convert_thread: threading.Thread | None = None
@@ -108,30 +163,27 @@ class FBXConverterApp:
         self.dep_btn.grid(row=0, column=0, columnspan=3, pady=(0, 10), sticky="ew")
 
         ttk.Label(main, text="Input Folder:").grid(row=1, column=0, sticky="e")
-        self.input_var = tk.StringVar(value=str(""))
+        self.input_var = tk.StringVar(value=settings["input_folder"])
         ttk.Entry(main, textvariable=self.input_var).grid(row=1, column=1, padx=5, pady=5, sticky="ew")
         ttk.Button(main, text="Browse", command=self.browse_input).grid(row=1, column=2)
 
         ttk.Label(main, text="Output Folder:").grid(row=2, column=0, sticky="e")
-        self.output_var = tk.StringVar(value=str(""))
+        self.output_var = tk.StringVar(value=settings["output_folder"])
         ttk.Entry(main, textvariable=self.output_var).grid(row=2, column=1, padx=5, pady=5, sticky="ew")
         ttk.Button(main, text="Browse", command=self.browse_output).grid(row=2, column=2)
 
         opts = ttk.LabelFrame(main, text="Conversion Options", padding=10)
         opts.grid(row=3, column=0, columnspan=3, pady=10, sticky="ew")
-        self.keep_materials_var = tk.BooleanVar(value=True)
+        self.keep_materials_var = tk.BooleanVar(value=settings["keep_materials"])
         ttk.Checkbutton(opts, text="Keep Materials", variable=self.keep_materials_var).grid(row=0, column=0, sticky="w")
-        self.remove_textures_var = tk.BooleanVar(value=True)
+        self.remove_textures_var = tk.BooleanVar(value=settings["remove_textures"])
         ttk.Checkbutton(opts, text="Remove Textures", variable=self.remove_textures_var).grid(row=0, column=1, sticky="w")
 
         ttk.Label(main, text="Custom Data (JSON):").grid(row=4, column=0, sticky="ne")
         self.custom_text = tk.Text(main, height=6)
         self.custom_text.grid(row=4, column=1, columnspan=2, pady=5, sticky="nsew")
 
-        default_data = {
-            "origin": "origin_pack_name"
-        }
-        self.custom_text.insert("1.0", json.dumps(default_data, indent=4))
+        self.custom_text.insert("1.0", settings["custom_data"])
 
         self.progress = ttk.Progressbar(main)
         self.progress.grid(row=5, column=0, columnspan=3, pady=10, sticky="ew")
@@ -147,8 +199,26 @@ class FBXConverterApp:
         main.columnconfigure(2, weight=1)
         main.rowconfigure(4, weight=1)  # text box grows
 
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
         # Start polling queue
         self.root.after(100, self.poll_events)
+
+    def close(self):
+        settings = {
+            "input_folder": self.input_var.get(),
+            "output_folder": self.output_var.get(),
+            "keep_materials": self.keep_materials_var.get(),
+            "remove_textures": self.remove_textures_var.get(),
+            "custom_data": self.custom_text.get("1.0", "end-1c"),
+        }
+        try:
+            save_settings(self.settings_file, settings)
+        except OSError as e:
+            messagebox.showwarning(
+                "Settings could not be saved", str(e), parent=self.root
+            )
+        self.root.destroy()
 
     def browse_input(self):
         folder = filedialog.askdirectory(initialdir=self.input_var.get())
