@@ -18,7 +18,18 @@ def ensure_package(pkg: str):
     try:
         importlib.import_module(pkg)
     except ImportError:
+        if getattr(sys, "frozen", False):
+            raise
         subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
+
+
+def find_converter() -> str | None:
+    if os.name == "nt":
+        bundled = Path(__file__).with_name("fbx2gltf.exe")
+        if bundled.is_file():
+            return str(bundled.resolve())
+    return shutil.which("fbx2gltf")
+
 
 def install_dependencies() -> list[str]:
     missing: list[str] = []
@@ -26,7 +37,7 @@ def install_dependencies() -> list[str]:
         ensure_package("pygltflib")
     except Exception:
         missing.append("pygltflib")
-    if not shutil.which("fbx2gltf"):
+    if not find_converter():
         missing.append("fbx2gltf (install from https://github.com/facebookincubator/FBX2glTF)")
     return missing
 
@@ -94,7 +105,7 @@ def convert_fbx_to_glb(
 # GUI App
 # -----------------------------
 DEFAULT_SETTINGS = {
-    "input_folder": "",
+    "input_path": "",
     "output_folder": "",
     "keep_materials": True,
     "remove_textures": True,
@@ -123,6 +134,7 @@ def load_settings(path: Path) -> dict:
     if not isinstance(saved, dict):
         return DEFAULT_SETTINGS.copy()
 
+    saved.setdefault("input_path", saved.get("input_folder"))
     settings = DEFAULT_SETTINGS.copy()
     for key, default in DEFAULT_SETTINGS.items():
         value = saved.get(key)
@@ -162,10 +174,13 @@ class FBXConverterApp:
         self.dep_btn = ttk.Button(main, text="Check/Install Dependencies", command=self.handle_dependencies)
         self.dep_btn.grid(row=0, column=0, columnspan=3, pady=(0, 10), sticky="ew")
 
-        ttk.Label(main, text="Input Folder:").grid(row=1, column=0, sticky="e")
-        self.input_var = tk.StringVar(value=settings["input_folder"])
+        ttk.Label(main, text="Input FBX File or Folder:").grid(row=1, column=0, sticky="e")
+        self.input_var = tk.StringVar(value=settings["input_path"])
         ttk.Entry(main, textvariable=self.input_var).grid(row=1, column=1, padx=5, pady=5, sticky="ew")
-        ttk.Button(main, text="Browse", command=self.browse_input).grid(row=1, column=2)
+        input_buttons = ttk.Frame(main)
+        input_buttons.grid(row=1, column=2)
+        ttk.Button(input_buttons, text="File…", command=self.browse_input_file).pack(side=tk.LEFT)
+        ttk.Button(input_buttons, text="Folder…", command=self.browse_input_folder).pack(side=tk.LEFT)
 
         ttk.Label(main, text="Output Folder:").grid(row=2, column=0, sticky="e")
         self.output_var = tk.StringVar(value=settings["output_folder"])
@@ -190,7 +205,7 @@ class FBXConverterApp:
         self.status_label = ttk.Label(main, text="Idle", anchor="center")
         self.status_label.grid(row=6, column=0, columnspan=3, sticky="ew")
 
-        self.convert_btn = ttk.Button(main, text="Convert All FBX", command=self.start_conversion_thread)
+        self.convert_btn = ttk.Button(main, text="Convert FBX", command=self.start_conversion_thread)
         self.convert_btn.grid(row=7, column=0, columnspan=3, pady=15, sticky="ew")
 
         # Make columns/rows expand nicely
@@ -206,7 +221,7 @@ class FBXConverterApp:
 
     def close(self):
         settings = {
-            "input_folder": self.input_var.get(),
+            "input_path": self.input_var.get(),
             "output_folder": self.output_var.get(),
             "keep_materials": self.keep_materials_var.get(),
             "remove_textures": self.remove_textures_var.get(),
@@ -220,8 +235,21 @@ class FBXConverterApp:
             )
         self.root.destroy()
 
-    def browse_input(self):
-        folder = filedialog.askdirectory(initialdir=self.input_var.get())
+    def input_browse_directory(self) -> Path:
+        current = Path(self.input_var.get())
+        return current if current.is_dir() else current.parent
+
+    def browse_input_file(self):
+        file = filedialog.askopenfilename(
+            parent=self.root,
+            initialdir=self.input_browse_directory(),
+            filetypes=[("FBX files", "*.fbx")],
+        )
+        if file:
+            self.input_var.set(file)
+
+    def browse_input_folder(self):
+        folder = filedialog.askdirectory(parent=self.root, initialdir=self.input_browse_directory())
         if folder:
             self.input_var.set(folder)
 
@@ -245,48 +273,82 @@ class FBXConverterApp:
     def start_conversion_thread(self):
         if self.convert_thread and self.convert_thread.is_alive():
             return
+
+        input_text = self.input_var.get().strip()
+        input_path = Path(input_text)
+        if not input_text or not (
+            input_path.is_dir() or (input_path.is_file() and input_path.suffix.lower() == ".fbx")
+        ):
+            messagebox.showerror("Invalid input", "Select an FBX file or an input folder.", parent=self.root)
+            return
+
+        output_text = self.output_var.get().strip()
+        output_folder = Path(output_text)
+        if not output_text or not output_folder.is_dir():
+            messagebox.showerror("Invalid output", "Select an existing output folder.", parent=self.root)
+            return
+
+        custom_data_str = self.custom_text.get("1.0", "end-1c").strip()
+        try:
+            custom_data = json.loads(custom_data_str) if custom_data_str else {}
+        except json.JSONDecodeError as e:
+            messagebox.showerror("Invalid JSON", f"Custom data is not valid JSON:\n{e}", parent=self.root)
+            return
+        if not isinstance(custom_data, dict):
+            messagebox.showerror("Invalid JSON", "Custom data must be a JSON object.", parent=self.root)
+            return
+
+        converter = find_converter()
+        if converter is None:
+            messagebox.showerror("Missing converter", "Could not find fbx2gltf.", parent=self.root)
+            return
+
         self.convert_btn.config(state=tk.DISABLED)
         self.progress.config(value=0, maximum=100)
         self.status_label.config(text="Preparing…")
-        self.convert_thread = threading.Thread(target=self.convert_all, daemon=True)
+        self.convert_thread = threading.Thread(
+            target=self.convert_all,
+            args=(input_path, output_folder),
+            kwargs={
+                "custom_data": custom_data,
+                "keep_materials": self.keep_materials_var.get(),
+                "remove_textures": self.remove_textures_var.get(),
+                "fbx2gltf_path": converter,
+            },
+            daemon=True,
+        )
         self.convert_thread.start()
 
-    def convert_all(self):
+    def convert_all(
+        self,
+        input_path: Path,
+        output_folder: Path,
+        *,
+        custom_data: dict,
+        keep_materials: bool,
+        remove_textures: bool,
+        fbx2gltf_path: str,
+    ):
         try:
-            input_folder = Path(self.input_var.get())
-            output_folder = Path(self.output_var.get())
-            if not input_folder.exists() or not output_folder.exists():
-                self.events.put(("error", "Error", "Please select valid input and output folders."))
-                self.events.put(("done",))
-                return
-
-            custom_data_str = self.custom_text.get("1.0", tk.END).strip()
-            custom_data = {}
-            if custom_data_str:
-                try:
-                    custom_data = json.loads(custom_data_str)
-                except json.JSONDecodeError as e:
-                    self.events.put(("error", "Invalid JSON", f"Custom data is not valid JSON:\n{e}"))
-                    self.events.put(("done",))
-                    return
-
-            fbx_files = sorted(list(input_folder.rglob("*.fbx")))
+            if input_path.is_dir():
+                input_folder = input_path
+                fbx_files = sorted(
+                    file for file in input_folder.rglob("*")
+                    if file.suffix.lower() == ".fbx" and file.is_file()
+                )
+            else:
+                input_folder = input_path.parent
+                fbx_files = [input_path]
             if not fbx_files:
                 self.events.put(("info", "Info", "No FBX files found in input folder."))
-                self.events.put(("done",))
                 return
 
             self.events.put(("setmax", len(fbx_files)))
-            keep_materials = self.keep_materials_var.get()
-            remove_textures = self.remove_textures_var.get()
+            converted = 0
 
             for i, fbx_file in enumerate(fbx_files, start=1):
                 rel_path = fbx_file.relative_to(input_folder)
-
-                out_dir = output_folder / rel_path.parent
-                out_dir.mkdir(parents=True, exist_ok=True)
-
-                glb_file = out_dir / (fbx_file.stem + ".glb")
+                glb_file = output_folder / rel_path.with_suffix(".glb")
 
                 self.events.put((
                     "status",
@@ -294,13 +356,16 @@ class FBXConverterApp:
                 ))
 
                 try:
+                    glb_file.parent.mkdir(parents=True, exist_ok=True)
                     convert_fbx_to_glb(
                         fbx_file,
                         glb_file,
                         keep_materials=keep_materials,
                         remove_textures=remove_textures,
                         custom_data=custom_data,
+                        fbx2gltf_path=fbx2gltf_path,
                     )
+                    converted += 1
 
                 except subprocess.CalledProcessError as e:
                     self.events.put(("error", "Conversion failed", f"fbx2gltf failed for {fbx_file.name}:\n{e}"))
@@ -310,7 +375,9 @@ class FBXConverterApp:
                     self.events.put(("progress", i))
 
             self.events.put(("status", "Conversion complete"))
-            self.events.put(("info", "Done", f"Converted {len(fbx_files)} FBX files to GLB."))
+            self.events.put(("info", "Done", f"Converted {converted} of {len(fbx_files)} FBX files to GLB."))
+        except OSError as e:
+            self.events.put(("error", "Conversion failed", str(e)))
         finally:
             self.events.put(("done",))
 
